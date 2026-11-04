@@ -22,6 +22,7 @@ def _get_kwargs(
     *,
     start_time: str | Unset = UNSET,
     end_time: str | Unset = UNSET,
+    bucket: str | Unset = UNSET,
 ) -> dict[str, Any]:
 
     params: dict[str, Any] = {}
@@ -29,6 +30,8 @@ def _get_kwargs(
     params["start_time"] = start_time
 
     params["end_time"] = end_time
+
+    params["bucket"] = bucket
 
     params = {k: v for k, v in params.items() if v is not UNSET and v is not None}
 
@@ -93,6 +96,7 @@ def sync_detailed(
     client: AuthenticatedClient,
     start_time: str | Unset = UNSET,
     end_time: str | Unset = UNSET,
+    bucket: str | Unset = UNSET,
 ) -> Response[CommonRequestError | EngineOutputAispmGuardrailInteractionCountsResponse]:
     """
     Args:
@@ -100,6 +104,7 @@ def sync_detailed(
         workspace_id (str):
         start_time (str | Unset):
         end_time (str | Unset):
+        bucket (str | Unset):
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
@@ -114,6 +119,7 @@ def sync_detailed(
         workspace_id=workspace_id,
         start_time=start_time,
         end_time=end_time,
+        bucket=bucket,
     )
 
     response = client.get_httpx_client().request(
@@ -130,6 +136,7 @@ def sync(
     client: AuthenticatedClient,
     start_time: str | Unset = UNSET,
     end_time: str | Unset = UNSET,
+    bucket: str | Unset = UNSET,
 ) -> CommonRequestError | EngineOutputAispmGuardrailInteractionCountsResponse | None:
     """
     Args:
@@ -137,6 +144,7 @@ def sync(
         workspace_id (str):
         start_time (str | Unset):
         end_time (str | Unset):
+        bucket (str | Unset):
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
@@ -152,6 +160,7 @@ def sync(
         client=client,
         start_time=start_time,
         end_time=end_time,
+        bucket=bucket,
     ).parsed
 
 
@@ -162,6 +171,7 @@ async def asyncio_detailed(
     client: AuthenticatedClient,
     start_time: str | Unset = UNSET,
     end_time: str | Unset = UNSET,
+    bucket: str | Unset = UNSET,
 ) -> Response[CommonRequestError | EngineOutputAispmGuardrailInteractionCountsResponse]:
     """
     Args:
@@ -169,6 +179,7 @@ async def asyncio_detailed(
         workspace_id (str):
         start_time (str | Unset):
         end_time (str | Unset):
+        bucket (str | Unset):
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
@@ -183,6 +194,7 @@ async def asyncio_detailed(
         workspace_id=workspace_id,
         start_time=start_time,
         end_time=end_time,
+        bucket=bucket,
     )
 
     response = await client.get_async_httpx_client().request(**kwargs)
@@ -197,6 +209,7 @@ async def asyncio(
     client: AuthenticatedClient,
     start_time: str | Unset = UNSET,
     end_time: str | Unset = UNSET,
+    bucket: str | Unset = UNSET,
 ) -> CommonRequestError | EngineOutputAispmGuardrailInteractionCountsResponse | None:
     """
     Args:
@@ -204,6 +217,7 @@ async def asyncio(
         workspace_id (str):
         start_time (str | Unset):
         end_time (str | Unset):
+        bucket (str | Unset):
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
@@ -220,5 +234,6 @@ async def asyncio(
             client=client,
             start_time=start_time,
             end_time=end_time,
+            bucket=bucket,
         )
     ).parsed

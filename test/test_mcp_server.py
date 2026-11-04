@@ -5,6 +5,7 @@ and the tool layer is driven with a fake client, so no network or live backend i
 needed. Shape assumptions match the Switch Trust API responses.
 """
 
+import asyncio
 import json
 import os
 
@@ -580,6 +581,106 @@ class TestSwitchTrustClient:
         )
         assert "%7C" in seen["raw_path"]
 
+    def _tabular_client(self, body):
+        """A client whose scoped GETs all answer with ``body``."""
+
+        def handler(request):
+            if request.url.path == "/v1/auth/tenants":
+                return httpx.Response(
+                    200,
+                    json=[
+                        {"metadata": {"tenant_id": "t1", "active_workspace_id": "w1"}}
+                    ],
+                )
+            return httpx.Response(200, json=body)
+
+        return _make_client(handler)
+
+    def test_scoped_get_pairs_header_against_rows(self):
+        """The fakes elsewhere replace the client outright, so this is the only
+        coverage of normalisation happening at the real decode point."""
+        client = self._tabular_client(
+            {
+                "cursor": "c1",
+                "header": ["issue_id", "severity"],
+                "rows": [["iss1", "HIGH"], ["iss2", "LOW"]],
+                "total": 2,
+                "total_sampling": 0,
+            }
+        )
+
+        assert client.list_issues() == {
+            "data": [
+                {"issue_id": "iss1", "severity": "HIGH"},
+                {"issue_id": "iss2", "severity": "LOW"},
+            ],
+            "cursor": "c1",
+            "total": 2,
+        }
+
+    def test_scoped_get_reads_the_bare_header_row_array(self):
+        """GET /issues/{id} answers with [header, row] and no envelope."""
+        client = self._tabular_client([["rule_id", "severity"], ["r1", "HIGH"]])
+
+        assert client.get_issue("iss1") == {
+            "data": [{"rule_id": "r1", "severity": "HIGH"}],
+            "cursor": None,
+            "total": 1,
+        }
+
+    def test_scoped_get_leaves_a_typed_detail_alone(self):
+        """Asset detail is a real object, not a page; it must pass through."""
+        detail = {"id": "agent-1", "name": "a", "burn_rate": {"status": "healthy"}}
+        client = self._tabular_client(detail)
+
+        assert client.get_asset(client_mod.SCOPE_AGENTS, "agent-1") == detail
+
+    def test_scoped_get_normalises_asset_lists_and_edges(self):
+        page = {
+            "cursor": "",
+            "header": ["object_id", "name"],
+            "rows": [["obj1", "a"]],
+            "total": 1,
+        }
+        client = self._tabular_client(page)
+
+        assert client.list_assets(client_mod.SCOPE_AGENTS)["data"] == [
+            {"object_id": "obj1", "name": "a"}
+        ]
+        assert client.get_asset_edge(client_mod.SCOPE_AGENTS, "a1", "issues")[
+            "data"
+        ] == [{"object_id": "obj1", "name": "a"}]
+
+
+class TestNormalisePage:
+    def test_short_row_does_not_fail_the_page(self):
+        page = {"header": ["a", "b", "c"], "rows": [["1", "2"]]}
+
+        assert client_mod.normalise_page(page)["data"] == [{"a": "1", "b": "2"}]
+
+    def test_non_list_rows_are_skipped(self):
+        page = {"header": ["a"], "rows": [["1"], "nope", None]}
+
+        assert client_mod.normalise_page(page)["data"] == [{"a": "1"}]
+
+    def test_empty_page_is_not_an_error(self):
+        page = {"cursor": "", "header": ["a"], "rows": [], "total": 0}
+
+        assert client_mod.normalise_page(page) == {
+            "data": [],
+            "cursor": "",
+            "total": 0,
+        }
+
+    def test_already_normalised_page_is_unchanged(self):
+        page = {"data": [{"a": 1}], "cursor": None, "total": 1}
+
+        assert client_mod.normalise_page(page) == page
+
+    def test_other_payloads_pass_through(self):
+        for payload in ({"id": "x"}, [], [1, 2], ["a", "b"], None, "text"):
+            assert client_mod.normalise_page(payload) == payload
+
     def test_malformed_json_raises_client_error(self):
         def handler(request):
             # A 200 with a non-JSON body (e.g. an HTML error page from a proxy).
@@ -1065,6 +1166,24 @@ class TestTypedClientCalls:
         assert row["tool_definitions"][0]["name"] == "web_search"
         assert row["tool_use"][0]["id"] == "tu_1"
 
+    def test_list_roi_interactions_tolerates_non_conforming_blob(self):
+        # The columns are free-form JSONB the backend passes through verbatim,
+        # but the spec types them as arrays of objects, so parsing a row holding
+        # anything else raised "dictionary update sequence element #0 has
+        # length 3; 2 is required" and failed the whole page.
+        def handler(request):
+            return httpx.Response(
+                200,
+                json={
+                    "items": [{"id": "int_1", "tool_definitions": [["foo", "bar"]]}],
+                    "total_count": 1,
+                },
+            )
+
+        client = _make_client(_with_tenant_resolution(handler))
+        result = client.list_roi_interactions(agent_id="agn_1")
+        assert result["items"][0]["tool_definitions"] == [["foo", "bar"]]
+
     def test_list_roi_analyses_path_and_params(self):
         seen = {}
 
@@ -1337,6 +1456,67 @@ class TestPathSegmentValidation:
 # --------------------------------------------------------------------------
 
 
+def _page(header, rows, cursor=""):
+    """The engine's tabular page: rows are positional, aligned to header."""
+    return {
+        "cursor": cursor,
+        "header": header,
+        "rows": rows,
+        "total": len(rows),
+        "total_sampling": 0,
+    }
+
+
+_ISSUE_HEADER = [
+    "rule_id",
+    "severity",
+    "issue_id",
+    "element_count",
+    "agents_affected",
+    "rule_name",
+]
+
+
+def _issues_page(rows, cursor=""):
+    return _page(_ISSUE_HEADER, rows, cursor)
+
+
+_DETAIL_HEADER = [
+    "id",
+    "location_id",
+    "metadata",
+    "severity",
+    "path",
+    "code_location",
+    "rule_name",
+]
+
+
+def _details_page(detail_id, path, cursor=""):
+    """A findings page. Remediation and snippets ride inside the
+    metadata.finding_details JSON string, not as columns."""
+    finding = {
+        "severity": "HIGH",
+        "remediation": "Add an input guardrail.",
+        "evidence": [{"path": path, "code_snippet": "llm.invoke(user_input)"}],
+    }
+    return _page(
+        _DETAIL_HEADER,
+        [
+            [
+                detail_id,
+                "loc1",
+                {"agent_name": "a", "finding_details": json.dumps(finding)},
+                "HIGH",
+                path,
+                {"context": "def handler():"},
+                "Missing input guardrails",
+            ]
+        ],
+        cursor,
+    )
+
+
 class FakeClient:
     def __init__(self):
         self.calls = []
@@ -1347,43 +1527,24 @@ class FakeClient:
 
     def list_issues(self, params=None):
         self.calls.append(("list_issues", params))
-        return {
-            "data": [
-                {
-                    "id": "iss1",
-                    "rule_name": "Missing input guardrails",
-                    "severity": "HIGH",
-                }
-            ],
-            "total": 1,
-        }
+        return _issues_page([["r1", "HIGH", "iss1", 1, 1, "Missing input guardrails"]])
 
     def get_issue(self, issue_id):
-        return {
-            "id": issue_id,
-            "rule_name": "Missing input guardrails",
-            "severity": "HIGH",
-        }
+        # The single-issue route answers with a bare [header, row] array.
+        return [
+            ["rule_id", "severity", "element_count", "rule_name"],
+            ["r1", "HIGH", 1, "Missing input guardrails"],
+        ]
 
     def get_issue_objects(self, issue_id, params=None):
         self.calls.append(("get_issue_objects", issue_id, params))
-        return {"data": [{"id": "obj1"}]}
+        return _page(["object_id", "instance_count", "name"], [["obj1", 1, "agent"]])
 
     def get_object_details(self, issue_id, object_id, params=None):
-        return {
-            "details": [
-                {
-                    "id": "d1",
-                    "path": "src/agent.py",
-                    "code_snippet": "llm.invoke(user_input)",
-                    "remediation": "Add an input guardrail.",
-                    "evidence": [{"path": "src/agent.py", "code_snippet": "snip"}],
-                }
-            ]
-        }
+        return _details_page("d1", "src/agent.py")
 
     def get_object_detail(self, issue_id, object_id, detail_id):
-        return {"id": detail_id, "path": "src/agent.py"}
+        return _details_page(detail_id, "src/agent.py")
 
     def list_assets(self, scope, params=None):
         self.calls.append(("list_assets", scope, params))
@@ -1630,7 +1791,7 @@ class TestServerTools:
         assert "## How to resolve" in result["remediation_guidance"]
         # Browsing, not fixing: no agent procedure attached here.
         assert "Task:" not in result["remediation_guidance"]
-        assert result["objects"]["data"][0]["id"] == "obj1"
+        assert result["objects"]["data"][0]["object_id"] == "obj1"
 
     def test_get_issue_paginates_objects(self, fake_client):
         server_mod.get_issue("iss1", page_size=5, cursor="abc")
@@ -1910,29 +2071,28 @@ class PagingFakeClient:
         size = min(params.get("pageSize") or 25, self.page_cap)
         start = int(params.get("cursor") or 0)
         rows = [
-            {"id": f"iss{i}", "rule_name": "R", "severity": "HIGH"}
+            ["r", "HIGH", f"iss{i}", 1, 1, "R"]
             for i in range(start, min(start + size, self.total_issues))
         ]
         if self.stuck:
             # A backend that never advances: the budget is the only thing that
             # can stop this.
-            return {"data": rows, "cursor": "0"}
+            return _issues_page(rows, cursor="0")
         nxt = start + size
-        return {"data": rows, "cursor": str(nxt) if nxt < self.total_issues else ""}
+        return _issues_page(rows, cursor=str(nxt) if nxt < self.total_issues else "")
 
     def get_issue_objects(self, issue_id, params=None):
         self.requests += 1
         self.issue_ids_seen.append(issue_id)
         if issue_id in self.fail_objects_for:
             raise ClientError("objects unavailable")
-        return {"data": [{"id": f"{issue_id}-obj"}], "cursor": ""}
+        return _page(
+            ["object_id", "instance_count", "name"], [[f"{issue_id}-obj", 1, "a"]]
+        )
 
     def get_object_details(self, issue_id, object_id, params=None):
         self.requests += 1
-        return {
-            "details": [{"id": f"{object_id}-d", "path": "src/agent.py"}],
-            "cursor": "",
-        }
+        return _details_page(f"{object_id}-d", "src/agent.py")
 
 
 @pytest.fixture
@@ -2190,3 +2350,254 @@ def test_map_file_is_valid_json():
     ) as f:
         data = json.load(f)
     assert "Missing input guardrails" in data
+
+
+# --- issues: the real tabular wire shape -----------------------------------
+# The five issues routes return the engine's `EngineDataPage`
+# (`{cursor, header, rows: [[...]], total, total_sampling}`), not dict rows.
+# `GET /{issue_id}` is stranger still: a bare `[header, row]` JSON array.
+# These fakes mirror the headers the Go fetchers build, so the tools are
+# exercised against what the backend actually sends.
+
+
+class TabularIssuesFakeClient:
+    instance = VALID_INSTANCE
+    tenant_id = "t1"
+    workspace_id = "w1"
+
+    # Header leads with the caller's group_by, so column order is not fixed.
+    _ISSUE_COLUMNS = [
+        "rule_id",
+        "severity",
+        "issue_id",
+        "element_count",
+        "agents_affected",
+        "rule_name",
+        "rule_description",
+        "object_types",
+    ]
+
+    def list_issues(self, params=None):
+        return {
+            "cursor": "",
+            "header": self._ISSUE_COLUMNS,
+            "rows": [
+                [
+                    "aispm_missing_metadata_agent",
+                    "HIGH",
+                    "SR-aispm_missing_metadata_agent|HIGH",
+                    1,
+                    1,
+                    "Missing input guardrails",
+                    "desc",
+                    ["agent"],
+                ]
+            ],
+            "total": 1,
+            "total_sampling": 0,
+        }
+
+    def get_issue(self, issue_id):
+        return [
+            [
+                "rule_id",
+                "severity",
+                "element_count",
+                "agents_affected",
+                "rule_name",
+                "rule_description",
+                "object_types",
+            ],
+            [
+                "aispm_missing_metadata_agent",
+                "HIGH",
+                1,
+                1,
+                "Missing input guardrails",
+                "desc",
+                ["agent"],
+            ],
+        ]
+
+    def get_issue_objects(self, issue_id, params=None):
+        return {
+            "cursor": "",
+            "header": ["object_id", "instance_count", "name"],
+            "rows": [["obj1", 1, "conservation-agent"]],
+            "total": 1,
+            "total_sampling": 0,
+        }
+
+    def get_object_details(self, issue_id, object_id, params=None):
+        return {
+            "cursor": "",
+            "header": [
+                "id",
+                "location_id",
+                "metadata",
+                "severity",
+                "path",
+                "code_location",
+                "rule_name",
+                "rule_description",
+            ],
+            "rows": [
+                [
+                    "d1",
+                    "loc1",
+                    {
+                        "agent_name": "conservation-agent",
+                        "finding_details": json.dumps(
+                            {
+                                "severity": "HIGH",
+                                "remediation": "Add agent metadata.",
+                                "evidence": [
+                                    {
+                                        "path": "src/conservation-agent-019faf83.py",
+                                        "code_snippet": "agent = Agent()",
+                                    }
+                                ],
+                            }
+                        ),
+                    },
+                    "HIGH",
+                    "src/conservation-agent-019faf83.py",
+                    {"context": "agent = Agent()"},
+                    "Missing input guardrails",
+                    "desc",
+                ]
+            ],
+            "total": 1,
+            "total_sampling": 0,
+        }
+
+    def get_object_detail(self, issue_id, object_id, detail_id):
+        return self.get_object_details(issue_id, object_id)
+
+
+@pytest.fixture
+def tabular_client(monkeypatch):
+    fake = TabularIssuesFakeClient()
+    monkeypatch.setattr(server_mod, "_client", fake)
+    monkeypatch.setenv("SWITCH_TRUST_REMEDIATION_DIR", _remediation_dir())
+    monkeypatch.setattr(server_mod, "_remediation", None)
+    return fake
+
+
+class TestIssuesTabularShape:
+    def test_find_issues_for_file_finds_the_known_finding(self, tabular_client):
+        result = server_mod.find_issues_for_file(
+            "src/conservation-agent-019faf83.py", max_issues=100
+        )
+
+        assert result["match_count"] == 1
+        match = result["matches"][0]
+        assert match["issue_id"] == "SR-aispm_missing_metadata_agent|HIGH"
+        assert match["rule_name"] == "Missing input guardrails"
+        assert match["severity"] == "HIGH"
+
+    def test_find_issues_for_file_never_claims_a_clean_unparsed_scan(
+        self, tabular_client
+    ):
+        result = server_mod.find_issues_for_file("src/does-not-exist.py")
+
+        # Zero matches is only trustworthy if issues were actually scanned.
+        assert result["scan"]["issues_scanned"] > 0
+
+    def test_get_issue_returns_rule_name_and_guidance(self, tabular_client):
+        result = server_mod.get_issue("SR-aispm_missing_metadata_agent|HIGH")
+
+        assert result["rule_name"] == "Missing input guardrails"
+        assert result["remediation_guidance"] is not None
+
+
+class TestMergeFindingDetails:
+    def test_lifts_remediation_and_evidence_out_of_the_json_string(self):
+        row = {
+            "id": "d1",
+            "metadata": {
+                "finding_details": json.dumps(
+                    {
+                        "remediation": "Do the thing.",
+                        "evidence": [{"path": "p.py", "code_snippet": "x"}],
+                    }
+                )
+            },
+        }
+
+        merged = server_mod._merge_finding_details(row)
+
+        assert merged["remediation"] == "Do the thing."
+        assert server_mod._first_snippet(merged) == "x"
+        assert server_mod._finding_paths(merged) == ["p.py"]
+
+    def test_a_real_column_wins_over_the_blob(self):
+        row = {
+            "path": "column.py",
+            "metadata": {"finding_details": json.dumps({"path": "blob.py"})},
+        }
+
+        assert server_mod._merge_finding_details(row)["path"] == "column.py"
+
+    def test_unusable_metadata_is_left_alone(self):
+        for metadata in (
+            None,
+            {},
+            "nope",
+            {"finding_details": "not json"},
+            {"finding_details": ""},
+            {"finding_details": "[1,2]"},
+        ):
+            row = {"id": "d1", "metadata": metadata}
+            assert server_mod._merge_finding_details(row) == row
+
+
+class _UnreadableClient:
+    """A backend answering with a shape nothing here understands."""
+
+    instance = VALID_INSTANCE
+
+    def resolve_scope(self):
+        return ("t1", "w1")
+
+    def list_issues(self, params=None):
+        return "unexpected"
+
+
+class TestUnreadableResponse:
+    def test_scan_is_not_reported_complete(self, monkeypatch):
+        monkeypatch.setattr(server_mod, "_client", _UnreadableClient())
+
+        result = server_mod.find_issues_for_file("src/agent.py")
+
+        assert result["scan"]["complete"] is False
+        assert result["scan"]["stopped_by"] == "unreadable_response"
+        assert result["match_count"] == 0
+
+
+class TestToolAnnotations:
+    def test_every_tool_is_marked_read_only(self):
+        # Fails if a tool is added without an annotation, so a future write tool
+        # has to opt out deliberately rather than by omission.
+        tools = asyncio.run(server_mod.mcp.list_tools())
+
+        assert tools
+        unmarked = [
+            tool.name
+            for tool in tools
+            if not (tool.annotations and tool.annotations.readOnlyHint)
+        ]
+        assert unmarked == []
+
+
+class TestGetFindingDetail:
+    def test_single_finding_is_unwrapped_and_merged(self, fake_client):
+        result = server_mod.get_finding_detail("iss1", "obj1", "d1")
+
+        assert result["id"] == "d1"
+        assert result["remediation"] == "Add an input guardrail."
+
+    def test_listing_findings_merges_each_row(self, fake_client):
+        result = server_mod.get_finding_detail("iss1", "obj1")
+
+        assert result["data"][0]["remediation"] == "Add an input guardrail."

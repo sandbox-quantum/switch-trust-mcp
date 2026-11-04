@@ -11,12 +11,14 @@ Env:  SWITCH_TRUST_API_KEY (sk_...) and SWITCH_TRUST_INSTANCE (https://<host>)
 
 from __future__ import annotations
 
+import json
 import logging
 
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
+from mcp.types import ToolAnnotations
 
 from switch_trust_mcp import client as client_mod
 from switch_trust_mcp.client import ClientError, SwitchTrustClient
@@ -26,6 +28,9 @@ from switch_trust_mcp.remediation import RemediationDocs
 logger = logging.getLogger(__name__)
 
 mcp = FastMCP("switch-trust-mcp")
+
+# Phase 1 is read-only, so every tool below advertises it in tools/list.
+_READ_ONLY = ToolAnnotations(readOnlyHint=True)
 
 # Lazily initialized shared singletons (config errors surface on first tool use,
 # not at import time, so the server process can still start). One client for
@@ -81,15 +86,22 @@ def _extract_rule_name(record: dict[str, Any]) -> str | None:
 
 
 def _extract_id(record: dict[str, Any]) -> str | None:
-    for key in ("id", "issue_id", "issueId", "instance_id", "instanceId"):
+    # object_id is the affected-object rows' own id column; without it every
+    # object in find_issues_for_file's fan-out is skipped.
+    for key in ("id", "issue_id", "issueId", "object_id", "instance_id", "instanceId"):
         value = record.get(key)
         if value:
             return str(value)
     return None
 
 
-def _iter_rows(payload: Any) -> list[dict[str, Any]]:
-    """Extract the row list from a paged or bare-list response."""
+def _iter_rows(payload: Any) -> list[dict[str, Any]] | None:
+    """Rows from a paged or bare-list response, or None if the shape is unreadable.
+
+    None and an empty list are different answers: "we could not read this" must
+    not be reported as "there is nothing here".
+    """
+    payload = client_mod.normalise_page(payload)
     if isinstance(payload, list):
         return [r for r in payload if isinstance(r, dict)]
     if isinstance(payload, dict):
@@ -97,7 +109,7 @@ def _iter_rows(payload: Any) -> list[dict[str, Any]]:
             value = payload.get(key)
             if isinstance(value, list):
                 return [r for r in value if isinstance(r, dict)]
-    return []
+    return None
 
 
 def _next_cursor(payload: Any) -> str | None:
@@ -116,22 +128,15 @@ def _next_cursor(payload: Any) -> str | None:
 
 def _rows_to_dicts(payload: Any) -> dict[str, Any]:
     """Convert a tabular ``{cursor, header, rows, total}`` engine-query
-    response (guardrail/session/interaction endpoints) into row dicts.
+    response (the session/interaction analytics endpoints) into row dicts.
 
-    ``_iter_rows``/``_next_cursor`` assume dict-shaped rows; this shape pairs
-    a shared ``header`` list against each ``rows`` entry instead.
+    Unlike ``normalise_page``, which it delegates the pairing to, this always
+    returns a page dict: its callers index ``["data"]`` directly.
     """
-    if not isinstance(payload, dict):
+    page = client_mod.normalise_page(payload)
+    if not isinstance(page, dict) or "data" not in page:
         return {"data": [], "cursor": None, "total": None}
-    header = payload.get("header") or []
-    rows = payload.get("rows") or []
-    return {
-        # strict=False: a backend row shorter/longer than header must not crash
-        # the whole listing over one malformed record.
-        "data": [dict(zip(header, row, strict=False)) for row in rows],
-        "cursor": payload.get("cursor"),
-        "total": payload.get("total"),
-    }
+    return page
 
 
 def _trim_interaction_row(row: dict[str, Any]) -> dict[str, Any]:
@@ -223,6 +228,9 @@ class _Budget:
         self._remaining = max_requests
         self.spent = 0
         self.exhausted = False
+        # A page whose shape we could not read. Tracked here because the
+        # budget is already shared across one call's nested _iter_pages walks.
+        self.unparsed = False
 
     def take(self) -> bool:
         if self._remaining <= 0:
@@ -250,7 +258,11 @@ def _iter_pages(
         if cursor:
             params["cursor"] = cursor
         payload = fetch(params)
-        for row in _iter_rows(payload):
+        rows = _iter_rows(payload)
+        if rows is None:
+            budget.unparsed = True
+            return
+        for row in rows:
             yield row
             yielded += 1
             if limit is not None and yielded >= limit:
@@ -258,6 +270,33 @@ def _iter_pages(
         cursor = _next_cursor(payload)
         if not cursor:
             return
+
+
+def _merge_finding_details(detail: dict[str, Any]) -> dict[str, Any]:
+    """Lift ``metadata.finding_details`` into the row it describes.
+
+    The finding's remediation, evidence and code snippets are not columns:
+    the analysis layer packs them into that one JSON *string*. Merging them up
+    (without overwriting a real column) is what lets the readers below stay
+    plain attribute lookups.
+    """
+    if not isinstance(detail, dict):
+        return detail
+    metadata = detail.get("metadata")
+    if not isinstance(metadata, dict):
+        return detail
+    raw = metadata.get("finding_details")
+    if not isinstance(raw, str) or not raw:
+        return detail
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return detail
+    if not isinstance(parsed, dict):
+        return detail
+    merged = dict(parsed)
+    merged.update(detail)
+    return merged
 
 
 def _finding_paths(detail: dict[str, Any]) -> list[str]:
@@ -295,7 +334,7 @@ def _paths_match(finding_path: str, target: str) -> bool:
 # --- tools: fix-focused core -----------------------------------------------
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 def get_context() -> dict[str, Any]:
     """Show the resolved backend scope (instance, tenant, workspace).
 
@@ -317,7 +356,7 @@ def get_context() -> dict[str, Any]:
     return _handle(run)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 def list_issues(
     severity: list[str] | None = None,
     rule_id: list[str] | None = None,
@@ -350,7 +389,7 @@ def list_issues(
     return _handle(run)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 def get_issue(
     issue_id: str,
     page_size: int = _DEFAULT_PAGE_SIZE,
@@ -367,21 +406,23 @@ def get_issue(
 
     def run() -> Any:
         client = _get_client()
-        issue = client.get_issue(issue_id)
-        issue_record = issue if isinstance(issue, dict) else {}
+        rows = _iter_rows(client.get_issue(issue_id))
+        issue_record = rows[0] if rows else {}
         rule_name = _extract_rule_name(issue_record)
         guidance = None
         if rule_name:
             guidance = _get_remediation().get_markdown(rule_name)
-        objects = client.get_issue_objects(
-            issue_id,
-            {
-                "pageSize": _clamp(page_size, _MAX_PAGE_SIZE, _DEFAULT_PAGE_SIZE),
-                "cursor": cursor,
-            },
+        objects = client_mod.normalise_page(
+            client.get_issue_objects(
+                issue_id,
+                {
+                    "pageSize": _clamp(page_size, _MAX_PAGE_SIZE, _DEFAULT_PAGE_SIZE),
+                    "cursor": cursor,
+                },
+            )
         )
         return {
-            "issue": issue,
+            "issue": issue_record,
             "rule_name": rule_name,
             "remediation_guidance": guidance,
             "objects": objects,
@@ -390,7 +431,7 @@ def get_issue(
     return _handle(run)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 def get_finding_detail(
     issue_id: str, object_id: str, detail_id: str | None = None
 ) -> Any:
@@ -403,13 +444,17 @@ def get_finding_detail(
     def run() -> Any:
         client = _get_client()
         if detail_id:
-            return client.get_object_detail(issue_id, object_id, detail_id)
-        return client.get_object_details(issue_id, object_id)
+            page = client.get_object_detail(issue_id, object_id, detail_id)
+            rows = _iter_rows(page)
+            return _merge_finding_details(rows[0]) if rows else {}
+        page = client_mod.normalise_page(client.get_object_details(issue_id, object_id))
+        rows = _iter_rows(page) or []
+        return {**page, "data": [_merge_finding_details(row) for row in rows]}
 
     return _handle(run)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 def find_issues_for_file(path: str, max_issues: int = _DEFAULT_MAX_ISSUES) -> Any:
     """Find issues whose findings reference a given working-tree file.
 
@@ -464,7 +509,8 @@ def find_issues_for_file(path: str, max_issues: int = _DEFAULT_MAX_ISSUES) -> An
                             budget,
                             page_size,
                         )
-                        for detail in details:
+                        for row in details:
+                            detail = _merge_finding_details(row)
                             matched = [
                                 fp
                                 for fp in _finding_paths(detail)
@@ -495,6 +541,8 @@ def find_issues_for_file(path: str, max_issues: int = _DEFAULT_MAX_ISSUES) -> An
         stopped_by = None
         if budget.exhausted:
             stopped_by = "requests"
+        elif budget.unparsed:
+            stopped_by = "unreadable_response"
         elif issues_scanned >= limit:
             stopped_by = "issues"
         return {
@@ -525,7 +573,7 @@ def _first_snippet(detail: dict[str, Any]) -> str | None:
     return None
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 def get_remediation_guidance(rule_name: str) -> dict[str, Any]:
     """Get the rule-level remediation guidance markdown for a rule name.
 
@@ -592,7 +640,7 @@ def _get_asset_with_edges(scope: str, asset_id: str, edges: tuple[str, ...]) -> 
     return _handle(run)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 def list_models(
     name: str | None = None,
     severity: str | None = None,
@@ -616,7 +664,7 @@ def list_models(
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 def list_agents(
     name: str | None = None,
     severity: str | None = None,
@@ -640,7 +688,7 @@ def list_agents(
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 def list_tools(
     name: str | None = None,
     severity: str | None = None,
@@ -660,7 +708,7 @@ def list_tools(
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 def list_mcp_servers(
     name: str | None = None,
     severity: str | None = None,
@@ -682,7 +730,7 @@ def list_mcp_servers(
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 def get_model(asset_id: str) -> Any:
     """Get a model's detail plus its attached issues and code locations."""
     return _get_asset_with_edges(
@@ -690,7 +738,7 @@ def get_model(asset_id: str) -> Any:
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 def get_agent(asset_id: str) -> Any:
     """Get an agent's detail plus its issues, MCP servers, and code locations."""
     return _get_asset_with_edges(
@@ -700,7 +748,7 @@ def get_agent(asset_id: str) -> Any:
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 def get_tool(asset_id: str) -> Any:
     """Get a tool's detail plus its agents, issues, and code locations."""
     return _get_asset_with_edges(
@@ -708,7 +756,7 @@ def get_tool(asset_id: str) -> Any:
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 def get_mcp_server(asset_id: str) -> Any:
     """Get an MCP server's detail plus its issues and code locations.
 
@@ -723,7 +771,7 @@ def get_mcp_server(asset_id: str) -> Any:
 # --- tools: guardrail policies & LLM-interaction analytics -----------------
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 def list_guardrail_policies(
     search: str | None = None, page: int = 1, page_size: int = 25
 ) -> Any:
@@ -744,7 +792,7 @@ def list_guardrail_policies(
     return _handle(run)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 def get_guardrail_policy(policy_id: str) -> Any:
     """Get one guardrail policy's detail: name, description, and the
     user/assistant detector configuration."""
@@ -755,7 +803,7 @@ def get_guardrail_policy(policy_id: str) -> Any:
     return _handle(run)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 def get_guardrail_interaction_counts(agent_id: str | None = None) -> Any:
     """Guardrail-decision counts (ok/blocked/redacted/alerted/errored) across
     LLM interactions, optionally scoped to one agent."""
@@ -766,7 +814,7 @@ def get_guardrail_interaction_counts(agent_id: str | None = None) -> Any:
     return _handle(run)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 def get_guardrail_outcomes(agent_id: str | None = None) -> Any:
     """Guardrail outcome totals across LLM interactions, optionally scoped to
     one agent. Same underlying data as get_guardrail_interaction_counts,
@@ -778,7 +826,7 @@ def get_guardrail_outcomes(agent_id: str | None = None) -> Any:
     return _handle(run)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 def get_guardrail_categories(agent_id: str | None = None) -> Any:
     """Guardrail-detector-category counts across LLM interactions,
     optionally scoped to one agent."""
@@ -789,7 +837,7 @@ def get_guardrail_categories(agent_id: str | None = None) -> Any:
     return _handle(run)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 def list_llm_interactions(
     search: str | None = None,
     agent_id: str | None = None,
@@ -820,7 +868,7 @@ def list_llm_interactions(
     return _handle(run)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 def get_interaction(interaction_id: str) -> Any:
     """Get one LLM interaction's full detail (prompt, response, guardrail events)."""
 
@@ -831,7 +879,7 @@ def get_interaction(interaction_id: str) -> Any:
     return _handle(run)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 def list_llm_sessions(
     agent_id: str,
     sort: str | None = None,
@@ -858,7 +906,7 @@ def list_llm_sessions(
     return _handle(run)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 def get_llm_session(session_id: str) -> Any:
     """Get one LLM session's detail: aggregate cost/tokens/turns and the
     full per-turn list."""
@@ -872,7 +920,7 @@ def get_llm_session(session_id: str) -> Any:
 # --- tools: ROI / cost-optimization analytics -------------------------------
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 def list_roi_agents(page: int | None = None, page_size: int = 25) -> Any:
     """List agents' LLM activity summaries (latest_interaction_time,
     interaction_count) for the workspace. Drives ROI/cost-optimization
@@ -890,7 +938,7 @@ def list_roi_agents(page: int | None = None, page_size: int = 25) -> Any:
     return _handle(run)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 def list_roi_interactions(
     agent_id: str,
     since: str | None = None,
@@ -919,7 +967,7 @@ def list_roi_interactions(
     return _handle(run)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 def list_roi_analyses(
     agent_id: str | None = None,
     analysis_type: str | None = None,
@@ -948,7 +996,7 @@ def list_roi_analyses(
     return _handle(run)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 def get_latest_roi_analyses(agent_id: str, analysis_types: list[str]) -> Any:
     """Get the latest *finished* ROI analysis result per type for one agent —
     the agent's current cost-optimization recommendations.
@@ -967,7 +1015,7 @@ def get_latest_roi_analyses(agent_id: str, analysis_types: list[str]) -> Any:
     return _handle(run)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 def get_roi_analysis(analysis_id: str) -> Any:
     """Get one ROI analysis result by ID (findings, estimated $ savings,
     status, timestamps)."""
@@ -981,7 +1029,7 @@ def get_roi_analysis(analysis_id: str) -> Any:
 # --- tools: evaluations & red-teaming (eval) --------------------------------
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 def list_evaluations(
     search: str | None = None,
     approach: str | None = None,
@@ -1010,7 +1058,7 @@ def list_evaluations(
     return _handle(run)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 def get_evaluation(evaluation_id: str) -> Any:
     """Get one evaluation definition's full detail, including its config
     (attack_techniques/adversarial_goals/num_prompts/max_turns for
@@ -1022,7 +1070,7 @@ def get_evaluation(evaluation_id: str) -> Any:
     return _handle(run)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 def list_agent_evaluations(
     agent_id: str | None = None,
     evaluation_id: str | None = None,
@@ -1054,7 +1102,7 @@ def list_agent_evaluations(
     return _handle(run)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 def get_agent_evaluation(agent_evaluation_id: str) -> Any:
     """Get one agent<->evaluation assignment's full detail."""
 
@@ -1064,7 +1112,7 @@ def get_agent_evaluation(agent_evaluation_id: str) -> Any:
     return _handle(run)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 def get_agent_evaluation_summary(agent_id: str) -> Any:
     """Get one agent's evaluation health rollup: health (score/previous_score),
     coverage (per-category pass/at-risk/not-run counts), and score trend over
@@ -1076,7 +1124,7 @@ def get_agent_evaluation_summary(agent_id: str) -> Any:
     return _handle(run)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 def list_evaluation_runs(
     evaluation_id: str | None = None,
     agent_evaluation_id: str | None = None,
@@ -1103,7 +1151,7 @@ def list_evaluation_runs(
     return _handle(run)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 def get_evaluation_run(evaluation_run_id: str) -> Any:
     """Get one evaluation run's detail: status, progress, summary, timestamps."""
 
@@ -1113,7 +1161,7 @@ def get_evaluation_run(evaluation_run_id: str) -> Any:
     return _handle(run)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 def list_evaluation_run_results(
     evaluation_run_id: str,
     page: int = 1,
@@ -1147,7 +1195,7 @@ def list_evaluation_run_results(
     return _handle(run)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 def get_agent_endpoint(agent_id: str) -> Any:
     """Get one agent's target-endpoint config for red-teaming (endpoint_url,
     endpoint_auth_type, model_type, config). Secrets (endpoint_credential,

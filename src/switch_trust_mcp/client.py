@@ -173,6 +173,44 @@ def is_safe_path_segment(value: str) -> bool:
     return bool(_SAFE_PATH_SEGMENT.match(value))
 
 
+def normalise_page(payload: Any) -> Any:
+    """Pair a tabular engine response's ``header`` against its ``rows``.
+
+    The issues and inventory routes answer with positional rows
+    (``{cursor, header, rows: [[...]], total}``), and the single-issue route
+    with a bare ``[header, row]`` array. Both are unusable to a caller reading
+    fields by name, so they are converted to ``{data: [{...}], cursor, total}``
+    here, at the one place those responses are decoded. A payload that is
+    neither shape (a typed asset detail, a guardrail count) is returned
+    untouched.
+    """
+    if isinstance(payload, dict) and isinstance(payload.get("header"), list):
+        header = payload["header"]
+        rows = payload.get("rows") or []
+        return {
+            # strict=False: one malformed row must not fail the whole page.
+            "data": [
+                dict(zip(header, row, strict=False))
+                for row in rows
+                if isinstance(row, list)
+            ],
+            "cursor": payload.get("cursor"),
+            "total": payload.get("total"),
+        }
+    if (
+        isinstance(payload, list)
+        and len(payload) == 2
+        and all(isinstance(part, list) for part in payload)
+    ):
+        header, row = payload
+        return {
+            "data": [dict(zip(header, row, strict=False))],
+            "cursor": None,
+            "total": 1,
+        }
+    return payload
+
+
 class ClientError(Exception):
     """Raised for HTTP or transport failures against the backend."""
 
@@ -438,12 +476,14 @@ class SwitchTrustClient:
             f"/tenants/{encode_path_segment('tenant_id', tenant_id)}"
             f"/workspaces/{encode_path_segment('workspace_id', workspace_id)}{rest}"
         )
-        return self._request(self._platform_http, "GET", path, params=params)
+        return normalise_page(
+            self._request(self._platform_http, "GET", path, params=params)
+        )
 
-    def _typed(self, sync_fn: Any, *args: Any, **kwargs: Any) -> Any:
-        """Issue the request a generated ``sync()`` function would issue, and
-        convert a successful parsed attrs model to a plain dict via the
-        model's own ``to_dict()``.
+    def _issue_typed(
+        self, sync_fn: Any, *args: Any, **kwargs: Any
+    ) -> tuple[Any, str, str, httpx.Response]:
+        """Issue the request a generated ``sync()`` would issue, unparsed.
 
         Deliberately does not delegate to ``sync()``/``sync_detailed()`` for
         non-2xx responses: those parse any error status via the generated
@@ -466,6 +506,12 @@ class SwitchTrustClient:
                 _describe_error_response(method, url, response),
                 status_code=response.status_code,
             )
+        return module, method, url, response
+
+    def _typed(self, sync_fn: Any, *args: Any, **kwargs: Any) -> Any:
+        """Issue a generated operation's request and return its parsed model as
+        a plain dict via the model's own ``to_dict()``."""
+        module, method, url, response = self._issue_typed(sync_fn, *args, **kwargs)
         try:
             result = module._parse_response(
                 client=self._platform_client, response=response
@@ -480,6 +526,23 @@ class SwitchTrustClient:
                 f"{method} {url} -> undocumented response status {response.status_code}"
             )
         return result.to_dict()
+
+    def _typed_raw(self, sync_fn: Any, *args: Any, **kwargs: Any) -> Any:
+        """Like ``_typed``, but returns the decoded JSON body without parsing it
+        into the generated model.
+
+        For routes whose spec over-describes a free-form JSONB column the
+        backend passes through verbatim: the generated model's strict per-item
+        parse then raises on any blob that is not the promised shape, while the
+        tool layer only hands the rows straight on.
+        """
+        _module, method, url, response = self._issue_typed(sync_fn, *args, **kwargs)
+        if not response.content:
+            return {}
+        try:
+            return response.json()
+        except ValueError as exc:
+            raise ClientError(f"{method} {url} -> malformed JSON response") from exc
 
     # -- issues ------------------------------------------------------------
 
@@ -708,7 +771,9 @@ class SwitchTrustClient:
         order_enum = _optional_enum(RoiListInteractionsOrder, "order", order)
         if order_enum is not None:
             kwargs["order"] = order_enum
-        return self._typed(
+        # _typed_raw, not _typed: tool_definitions/tool_use are free-form JSONB
+        # that the spec over-describes as arrays of objects.
+        return self._typed_raw(
             roi_list_interactions.sync, tenant_id, workspace_id, **kwargs
         )
 

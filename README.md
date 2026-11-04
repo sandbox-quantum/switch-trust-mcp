@@ -61,6 +61,9 @@ Add to your MCP client config (Claude Code `.mcp.json`, Cursor, etc.):
 
 ## Tools
 
+Every tool is a backend read, and each one is advertised in `tools/list` with
+`annotations.readOnlyHint: true` so a client can classify it without calling it.
+
 **Fix-focused**
 
 - `get_context` — show the resolved instance / tenant / workspace.

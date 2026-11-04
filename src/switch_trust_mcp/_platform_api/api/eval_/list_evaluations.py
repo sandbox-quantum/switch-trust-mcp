@@ -22,6 +22,7 @@ def _get_kwargs(
     *,
     name: str | Unset = UNSET,
     approach: ListEvaluationsApproach | Unset = UNSET,
+    is_builtin: bool | Unset = UNSET,
     page: int | Unset = UNSET,
     page_size: int | Unset = UNSET,
     order: ListEvaluationsOrder | Unset = UNSET,
@@ -36,6 +37,8 @@ def _get_kwargs(
         json_approach = approach.value
 
     params["approach"] = json_approach
+
+    params["is_builtin"] = is_builtin
 
     params["page"] = page
 
@@ -113,6 +116,7 @@ def sync_detailed(
     client: AuthenticatedClient,
     name: str | Unset = UNSET,
     approach: ListEvaluationsApproach | Unset = UNSET,
+    is_builtin: bool | Unset = UNSET,
     page: int | Unset = UNSET,
     page_size: int | Unset = UNSET,
     order: ListEvaluationsOrder | Unset = UNSET,
@@ -123,6 +127,7 @@ def sync_detailed(
         workspace_id (str):
         name (str | Unset):
         approach (ListEvaluationsApproach | Unset):
+        is_builtin (bool | Unset):
         page (int | Unset):
         page_size (int | Unset):
         order (ListEvaluationsOrder | Unset):
@@ -140,6 +145,7 @@ def sync_detailed(
         workspace_id=workspace_id,
         name=name,
         approach=approach,
+        is_builtin=is_builtin,
         page=page,
         page_size=page_size,
         order=order,
@@ -159,6 +165,7 @@ def sync(
     client: AuthenticatedClient,
     name: str | Unset = UNSET,
     approach: ListEvaluationsApproach | Unset = UNSET,
+    is_builtin: bool | Unset = UNSET,
     page: int | Unset = UNSET,
     page_size: int | Unset = UNSET,
     order: ListEvaluationsOrder | Unset = UNSET,
@@ -169,6 +176,7 @@ def sync(
         workspace_id (str):
         name (str | Unset):
         approach (ListEvaluationsApproach | Unset):
+        is_builtin (bool | Unset):
         page (int | Unset):
         page_size (int | Unset):
         order (ListEvaluationsOrder | Unset):
@@ -187,6 +195,7 @@ def sync(
         client=client,
         name=name,
         approach=approach,
+        is_builtin=is_builtin,
         page=page,
         page_size=page_size,
         order=order,
@@ -200,6 +209,7 @@ async def asyncio_detailed(
     client: AuthenticatedClient,
     name: str | Unset = UNSET,
     approach: ListEvaluationsApproach | Unset = UNSET,
+    is_builtin: bool | Unset = UNSET,
     page: int | Unset = UNSET,
     page_size: int | Unset = UNSET,
     order: ListEvaluationsOrder | Unset = UNSET,
@@ -210,6 +220,7 @@ async def asyncio_detailed(
         workspace_id (str):
         name (str | Unset):
         approach (ListEvaluationsApproach | Unset):
+        is_builtin (bool | Unset):
         page (int | Unset):
         page_size (int | Unset):
         order (ListEvaluationsOrder | Unset):
@@ -227,6 +238,7 @@ async def asyncio_detailed(
         workspace_id=workspace_id,
         name=name,
         approach=approach,
+        is_builtin=is_builtin,
         page=page,
         page_size=page_size,
         order=order,
@@ -244,6 +256,7 @@ async def asyncio(
     client: AuthenticatedClient,
     name: str | Unset = UNSET,
     approach: ListEvaluationsApproach | Unset = UNSET,
+    is_builtin: bool | Unset = UNSET,
     page: int | Unset = UNSET,
     page_size: int | Unset = UNSET,
     order: ListEvaluationsOrder | Unset = UNSET,
@@ -254,6 +267,7 @@ async def asyncio(
         workspace_id (str):
         name (str | Unset):
         approach (ListEvaluationsApproach | Unset):
+        is_builtin (bool | Unset):
         page (int | Unset):
         page_size (int | Unset):
         order (ListEvaluationsOrder | Unset):
@@ -273,6 +287,7 @@ async def asyncio(
             client=client,
             name=name,
             approach=approach,
+            is_builtin=is_builtin,
             page=page,
             page_size=page_size,
             order=order,
