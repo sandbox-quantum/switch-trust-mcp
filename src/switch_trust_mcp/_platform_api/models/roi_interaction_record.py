@@ -15,6 +15,9 @@ if TYPE_CHECKING:
     from ..models.roi_interaction_record_tool_definitions_item import (
         RoiInteractionRecordToolDefinitionsItem,
     )
+    from ..models.roi_interaction_record_tool_response_item import (
+        RoiInteractionRecordToolResponseItem,
+    )
     from ..models.roi_interaction_record_tool_use_item import (
         RoiInteractionRecordToolUseItem,
     )
@@ -47,6 +50,7 @@ class RoiInteractionRecord:
         session_id (str | Unset):
         stop_reason (str | Unset):
         tool_definitions (list[RoiInteractionRecordToolDefinitionsItem] | Unset):
+        tool_response (list[RoiInteractionRecordToolResponseItem] | Unset):
         tool_use (list[RoiInteractionRecordToolUseItem] | Unset):
         total_latency_ms (int | Unset):
     """
@@ -71,6 +75,7 @@ class RoiInteractionRecord:
     session_id: str | Unset = UNSET
     stop_reason: str | Unset = UNSET
     tool_definitions: list[RoiInteractionRecordToolDefinitionsItem] | Unset = UNSET
+    tool_response: list[RoiInteractionRecordToolResponseItem] | Unset = UNSET
     tool_use: list[RoiInteractionRecordToolUseItem] | Unset = UNSET
     total_latency_ms: int | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
@@ -78,6 +83,9 @@ class RoiInteractionRecord:
     def to_dict(self) -> dict[str, Any]:
         from ..models.roi_interaction_record_tool_definitions_item import (
             RoiInteractionRecordToolDefinitionsItem,
+        )  # noqa: PLC0415
+        from ..models.roi_interaction_record_tool_response_item import (
+            RoiInteractionRecordToolResponseItem,
         )  # noqa: PLC0415
         from ..models.roi_interaction_record_tool_use_item import (
             RoiInteractionRecordToolUseItem,
@@ -127,6 +135,13 @@ class RoiInteractionRecord:
             for tool_definitions_item_data in self.tool_definitions:
                 tool_definitions_item = tool_definitions_item_data.to_dict()
                 tool_definitions.append(tool_definitions_item)
+
+        tool_response: list[dict[str, Any]] | Unset = UNSET
+        if not isinstance(self.tool_response, Unset):
+            tool_response = []
+            for tool_response_item_data in self.tool_response:
+                tool_response_item = tool_response_item_data.to_dict()
+                tool_response.append(tool_response_item)
 
         tool_use: list[dict[str, Any]] | Unset = UNSET
         if not isinstance(self.tool_use, Unset):
@@ -180,6 +195,8 @@ class RoiInteractionRecord:
             field_dict["stop_reason"] = stop_reason
         if tool_definitions is not UNSET:
             field_dict["tool_definitions"] = tool_definitions
+        if tool_response is not UNSET:
+            field_dict["tool_response"] = tool_response
         if tool_use is not UNSET:
             field_dict["tool_use"] = tool_use
         if total_latency_ms is not UNSET:
@@ -191,6 +208,9 @@ class RoiInteractionRecord:
     def from_dict(cls: type[T], src_dict: Mapping[str, Any]) -> T:
         from ..models.roi_interaction_record_tool_definitions_item import (
             RoiInteractionRecordToolDefinitionsItem,
+        )  # noqa: PLC0415
+        from ..models.roi_interaction_record_tool_response_item import (
+            RoiInteractionRecordToolResponseItem,
         )  # noqa: PLC0415
         from ..models.roi_interaction_record_tool_use_item import (
             RoiInteractionRecordToolUseItem,
@@ -248,6 +268,17 @@ class RoiInteractionRecord:
 
                 tool_definitions.append(tool_definitions_item)
 
+        _tool_response = d.pop("tool_response", UNSET)
+        tool_response: list[RoiInteractionRecordToolResponseItem] | Unset = UNSET
+        if _tool_response is not UNSET:
+            tool_response = []
+            for tool_response_item_data in _tool_response:
+                tool_response_item = RoiInteractionRecordToolResponseItem.from_dict(
+                    tool_response_item_data
+                )
+
+                tool_response.append(tool_response_item)
+
         _tool_use = d.pop("tool_use", UNSET)
         tool_use: list[RoiInteractionRecordToolUseItem] | Unset = UNSET
         if _tool_use is not UNSET:
@@ -282,6 +313,7 @@ class RoiInteractionRecord:
             session_id=session_id,
             stop_reason=stop_reason,
             tool_definitions=tool_definitions,
+            tool_response=tool_response,
             tool_use=tool_use,
             total_latency_ms=total_latency_ms,
         )

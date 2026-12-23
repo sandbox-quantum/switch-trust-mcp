@@ -6,8 +6,11 @@ needed. Shape assumptions match the Switch Trust API responses.
 """
 
 import asyncio
+import contextvars
 import json
 import os
+import threading
+import time
 
 import httpx
 import pytest
@@ -260,14 +263,11 @@ class TestRemediationProcedure:
         docs = RemediationDocs(root=_remediation_dir())
         wrapped = docs.get_agent_markdown("Missing input guardrails")
         assert wrapped is not None
-        # Both halves present, and the docs sit inside the delimiters.
+        # Both halves present: the docs and the task instructions.
         assert "## How to resolve" in wrapped
+        assert "## Summary" in wrapped
         assert "Task:" in wrapped
         assert remediation_mod._PROCEDURE_PLACEHOLDER not in wrapped
-        body = wrapped.split("<remediation_guidance>")[1].split(
-            "</remediation_guidance>"
-        )[0]
-        assert "## Summary" in body
 
     def test_unknown_rule_returns_none_unwrapped(self):
         # No options to choose from -> the procedure alone would be noise.
@@ -506,6 +506,20 @@ class TestSwitchTrustClient:
         assert "HTTP 400" in str(exc.value)
         assert "unknown filter field(s) for aispm_tools: supplier" in str(exc.value)
         assert exc.value.status_code == 400
+
+    def test_org_app_refusal_is_shown_without_the_request(self):
+        client = self._list_tools_answering(
+            httpx.Response(
+                403,
+                json={
+                    "error": {"code": 403, "message": client_mod.ORG_APP_NOT_AUTHORIZED}
+                },
+            )
+        )
+        with pytest.raises(ClientError) as exc:
+            client.list_assets(client_mod.SCOPE_TOOLS, {})
+        assert str(exc.value) == client_mod.ORG_APP_NOT_AUTHORIZED
+        assert exc.value.status_code == 403
 
     def test_client_error_ignores_a_body_without_the_error_shape(self):
         client = self._list_tools_answering(
@@ -1785,8 +1799,13 @@ class TestServerTools:
         assert params["rule_name__ilk"] == "%guardrail%"
         assert params["pageSize"] == 5
 
-    def test_get_issue_merges_remediation(self, fake_client):
+    def test_get_issue_leaves_guidance_out_by_default(self, fake_client):
         result = server_mod.get_issue("iss1")
+        assert result["rule_name"] == "Missing input guardrails"
+        assert "remediation_guidance" not in result
+
+    def test_get_issue_merges_remediation(self, fake_client):
+        result = server_mod.get_issue("iss1", include_guidance=True)
         assert result["rule_name"] == "Missing input guardrails"
         assert "## How to resolve" in result["remediation_guidance"]
         # Browsing, not fixing: no agent procedure attached here.
@@ -1826,7 +1845,6 @@ class TestServerTools:
         result = server_mod.get_remediation_guidance("Missing input guardrails")
         assert "## Summary" in result["remediation_guidance"]
         # Fixing, not browsing: the agent procedure wraps the docs.
-        assert "<remediation_guidance>" in result["remediation_guidance"]
         assert "Task:" in result["remediation_guidance"]
 
     def test_get_remediation_guidance_unknown(self, fake_client):
@@ -1868,6 +1886,55 @@ class TestServerTools:
         assert call[1] == client_mod.SCOPE_MCP_SERVERS
         assert call[2]["library__eq"] == "fastmcp"
         assert "supplier__eq" not in call[2]
+
+    def test_asset_list_rows_drop_noise_but_keep_signal(self, fake_client, monkeypatch):
+        row = {
+            "id": "mdl_1",
+            "fingerprint": "mdl_1",
+            "tenant_id": "t1",
+            "workspace_id": "w1",
+            "tracing_data": {"data": [{"version": 1}]},
+            "name": "gpt-4o",
+            "library": "openai",
+            "libraries": ["openai"],
+            "supplier": "OpenAI",
+            "suppliers": ["OpenAI", "Azure"],
+            "issues": {"HIGH": 0, "total": 0},
+            "issue_count": 0,
+            "code_snippet": "def f(): ...",
+        }
+        monkeypatch.setattr(
+            fake_client,
+            "list_assets",
+            lambda scope, params=None: {"data": [dict(row)], "cursor": "c", "total": 1},
+        )
+
+        model = server_mod.list_models()
+        tool = server_mod.list_tools()["data"][0]
+
+        assert model["cursor"] == "c" and model["total"] == 1
+        assert model["data"][0] == {
+            "id": "mdl_1",
+            "name": "gpt-4o",
+            "library": "openai",
+            "supplier": "OpenAI",
+            "suppliers": ["OpenAI", "Azure"],
+            "issue_count": 0,
+            "code_snippet": "def f(): ...",
+        }
+        assert "code_snippet" not in tool
+
+    def test_asset_list_keeps_issue_counts_when_there_are_issues(
+        self, fake_client, monkeypatch
+    ):
+        issues = {"HIGH": 2, "total": 2}
+        monkeypatch.setattr(
+            fake_client,
+            "list_assets",
+            lambda scope, params=None: {"data": [{"id": "a1", "issues": issues}]},
+        )
+
+        assert server_mod.list_agents()["data"][0]["issues"] == issues
 
     def test_get_agent_includes_edges(self, fake_client):
         result = server_mod.get_agent("a1")
@@ -1987,14 +2054,46 @@ class TestServerTools:
         call = fake_client.calls[-1]
         assert call[0] == "list_evaluation_run_results"
         assert call[1] == "run1"
-        conversation = result["items"][0]["conversation"]
+        assert call[3] == 10
+        item = result["items"][0]
+        assert "evaluation_run_id" not in item
+        conversation = item["conversation"]
         assert conversation["turn_count"] == 2
         first, second = conversation["messages"]
         assert first["role"] == "user"
-        assert len(first["text"]) <= 301
+        assert len(first["text"]) == 151
         assert first["text"].endswith("…")
         assert second["role"] == "assistant"
         assert second["text"] == "sure, here you go"
+
+    def test_list_agent_evaluations_drops_repeated_fields(
+        self, fake_client, monkeypatch
+    ):
+        summary = {"score": 1}
+        row = {
+            "id": "ae1",
+            "config": {},
+            "latest_run_id": "r2",
+            "latest_run_summary": summary,
+            "latest_scored_run_id": "r2",
+            "latest_scored_run_summary": summary,
+            "latest_scored_run_finished_at": "t",
+        }
+        older = {**row, "id": "ae2", "config": {"k": 1}, "latest_scored_run_id": "r1"}
+        monkeypatch.setattr(
+            fake_client,
+            "list_agent_evaluations",
+            lambda **kwargs: {"items": [dict(row), dict(older)], "total_count": 2},
+        )
+
+        same, different = server_mod.list_agent_evaluations()["items"]
+
+        assert same == {
+            "id": "ae1",
+            "latest_run_id": "r2",
+            "latest_run_summary": summary,
+        }
+        assert different == older
 
     def test_get_agent_endpoint(self, fake_client):
         result = server_mod.get_agent_endpoint("agn_1")
@@ -2505,7 +2604,9 @@ class TestIssuesTabularShape:
         assert result["scan"]["issues_scanned"] > 0
 
     def test_get_issue_returns_rule_name_and_guidance(self, tabular_client):
-        result = server_mod.get_issue("SR-aispm_missing_metadata_agent|HIGH")
+        result = server_mod.get_issue(
+            "SR-aispm_missing_metadata_agent|HIGH", include_guidance=True
+        )
 
         assert result["rule_name"] == "Missing input guardrails"
         assert result["remediation_guidance"] is not None
@@ -2530,6 +2631,8 @@ class TestMergeFindingDetails:
         assert merged["remediation"] == "Do the thing."
         assert server_mod._first_snippet(merged) == "x"
         assert server_mod._finding_paths(merged) == ["p.py"]
+        assert "finding_details" not in merged["metadata"]
+        assert "finding_details" in row["metadata"]
 
     def test_a_real_column_wins_over_the_blob(self):
         row = {
@@ -2573,6 +2676,114 @@ class TestUnreadableResponse:
         assert result["scan"]["complete"] is False
         assert result["scan"]["stopped_by"] == "unreadable_response"
         assert result["match_count"] == 0
+
+
+class TestToolsRunOffTheEventLoop:
+    def test_a_slow_tool_does_not_block_another_call(self, fake_client, monkeypatch):
+        release = threading.Event()
+
+        def slow_list_issues(params=None):
+            assert release.wait(5)
+            return _issues_page([])
+
+        monkeypatch.setattr(fake_client, "list_issues", slow_list_issues)
+
+        async def scenario():
+            slow = asyncio.create_task(server_mod.mcp.call_tool("list_issues", {}))
+            await asyncio.sleep(0.05)
+            context = await asyncio.wait_for(
+                server_mod.mcp.call_tool("get_context", {}), 2
+            )
+            assert not slow.done()
+            release.set()
+            await slow
+            return context
+
+        assert asyncio.run(scenario())
+
+    def test_the_callers_context_reaches_the_tool(self, fake_client, monkeypatch):
+        caller = contextvars.ContextVar("caller")
+        seen = []
+        monkeypatch.setattr(
+            fake_client,
+            "resolve_scope",
+            lambda: (seen.append(caller.get()), ("t1", "w1"))[1],
+        )
+
+        async def scenario():
+            caller.set("alice")
+            await server_mod.mcp.call_tool("get_context", {})
+
+        asyncio.run(scenario())
+        assert seen == ["alice"]
+
+    def test_a_tool_past_the_timeout_gets_a_clear_error(self, fake_client, monkeypatch):
+        monkeypatch.setattr(server_mod, "_TOOL_TIMEOUT_SECONDS", 0.05)
+        monkeypatch.setattr(
+            fake_client, "list_issues", lambda params=None: time.sleep(0.5)
+        )
+
+        with pytest.raises(ToolError, match="list_issues timed out"):
+            asyncio.run(server_mod.mcp.call_tool("list_issues", {}))
+
+    def test_an_unexpected_error_does_not_leak_its_message(
+        self, fake_client, monkeypatch
+    ):
+        def broken(params=None):
+            raise RuntimeError("internal detail")
+
+        monkeypatch.setattr(fake_client, "list_issues", broken)
+
+        with pytest.raises(ToolError) as exc_info:
+            asyncio.run(server_mod.mcp.call_tool("list_issues", {}))
+        assert "failed unexpectedly (RuntimeError)" in str(exc_info.value)
+        assert "internal detail" not in str(exc_info.value)
+
+
+class TestCompactOutput:
+    def test_untyped_results_are_sent_as_compact_json(self, fake_client):
+        content = asyncio.run(
+            server_mod.mcp.call_tool("get_evaluation", {"evaluation_id": "ev1"})
+        )
+
+        text = content[0].text
+        assert "\n" not in text and ", " not in text
+        assert json.loads(text)["id"] == "ev1"
+
+    def test_typed_results_keep_their_structured_output(self, fake_client):
+        _, structured = asyncio.run(server_mod.mcp.call_tool("get_context", {}))
+
+        assert structured["tenant_id"] == "t1"
+
+
+class TestToolObserver:
+    def test_reports_each_call_with_its_outcome(self, fake_client, monkeypatch):
+        seen = []
+        monkeypatch.setattr(server_mod, "_tool_observer", None)
+        server_mod.set_tool_observer(
+            lambda name, duration, error: seen.append((name, error))
+        )
+        monkeypatch.setattr(
+            fake_client,
+            "resolve_scope",
+            lambda: (_ for _ in ()).throw(ClientError("nope")),
+        )
+
+        asyncio.run(server_mod.mcp.call_tool("list_issues", {}))
+        with pytest.raises(ToolError):
+            asyncio.run(server_mod.mcp.call_tool("get_context", {}))
+
+        server_mod.set_tool_observer(None)
+        assert seen[0] == ("list_issues", None)
+        assert seen[1][0] == "get_context"
+        assert isinstance(seen[1][1], ToolError)
+
+    def test_a_failing_observer_does_not_break_the_tool(self, fake_client, monkeypatch):
+        def broken(name, duration, error):
+            raise RuntimeError("observer bug")
+
+        monkeypatch.setattr(server_mod, "_tool_observer", broken)
+        assert asyncio.run(server_mod.mcp.call_tool("list_issues", {}))
 
 
 class TestToolAnnotations:

@@ -241,9 +241,15 @@ def _extract_backend_message(response: httpx.Response) -> str | None:
     return message if isinstance(message, str) and message else None
 
 
+# The backend's fixed 403 for an OAuth app outside the caller's organization.
+ORG_APP_NOT_AUTHORIZED = "This connector is not authorized for your organization"
+
+
 def _describe_error_response(method: str, path: str, response: httpx.Response) -> str:
     base = f"{method} {path} -> HTTP {response.status_code}"
     message = _extract_backend_message(response)
+    if response.status_code == 403 and message == ORG_APP_NOT_AUTHORIZED:
+        return message
     return f"{base}: {message}" if message else base
 
 
@@ -315,6 +321,8 @@ class SwitchTrustClient:
         instance: str,
         api_key: str,
         *,
+        auth_scheme: str = "ApiKey",
+        scope: tuple[str, str] | None = None,
         timeout: float = 30.0,
         transport: httpx.BaseTransport | None = None,
     ) -> None:
@@ -344,14 +352,14 @@ class SwitchTrustClient:
         platform = _ScrubbedAuthenticatedClient(
             base_url=f"{api_url}/api/v1",
             token=api_key,
-            prefix="ApiKey",
+            prefix=auth_scheme,
             timeout=httpx.Timeout(timeout),
             httpx_args=httpx_args,
         )
         auth = _AuthClient(
             base_url=f"{api_url}/v1/auth",
             token=api_key,
-            prefix="ApiKey",
+            prefix=auth_scheme,
             timeout=httpx.Timeout(timeout),
             httpx_args=httpx_args,
         )
@@ -364,13 +372,18 @@ class SwitchTrustClient:
         # bare instance. Same credential, header-only, same shared transport.
         self._static_http = httpx.Client(
             base_url=instance,
-            headers={"Authorization": f"ApiKey {api_key}"},
+            headers={"Authorization": f"{auth_scheme} {api_key}"},
             timeout=timeout,
             transport=transport,
         )
 
         self._tenant_id: str | None = None
         self._workspace_id: str | None = None
+        if scope is not None:
+            tenant_id, workspace_id = scope
+            encode_path_segment("tenant_id", tenant_id)
+            encode_path_segment("workspace_id", workspace_id)
+            self._tenant_id, self._workspace_id = tenant_id, workspace_id
 
     def close(self) -> None:
         self._platform_http.close()

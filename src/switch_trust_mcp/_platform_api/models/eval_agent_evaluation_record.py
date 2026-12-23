@@ -34,6 +34,7 @@ class EvalAgentEvaluationRecord:
     """
     Attributes:
         agent_id (str | Unset):
+        agent_removed (bool | Unset):
         config (EvalAgentEvaluationRecordConfig | Unset):
         created_at (str | Unset):
         evaluation_id (str | Unset):
@@ -58,6 +59,7 @@ class EvalAgentEvaluationRecord:
     """
 
     agent_id: str | Unset = UNSET
+    agent_removed: bool | Unset = UNSET
     config: EvalAgentEvaluationRecordConfig | Unset = UNSET
     created_at: str | Unset = UNSET
     evaluation_id: str | Unset = UNSET
@@ -95,6 +97,8 @@ class EvalAgentEvaluationRecord:
         )  # noqa: PLC0415
 
         agent_id = self.agent_id
+
+        agent_removed = self.agent_removed
 
         config: dict[str, Any] | Unset = UNSET
         if not isinstance(self.config, Unset):
@@ -153,6 +157,8 @@ class EvalAgentEvaluationRecord:
         field_dict.update({})
         if agent_id is not UNSET:
             field_dict["agent_id"] = agent_id
+        if agent_removed is not UNSET:
+            field_dict["agent_removed"] = agent_removed
         if config is not UNSET:
             field_dict["config"] = config
         if created_at is not UNSET:
@@ -212,6 +218,8 @@ class EvalAgentEvaluationRecord:
 
         d = dict(src_dict)
         agent_id = d.pop("agent_id", UNSET)
+
+        agent_removed = d.pop("agent_removed", UNSET)
 
         _config = d.pop("config", UNSET)
         config: EvalAgentEvaluationRecordConfig | Unset
@@ -285,6 +293,7 @@ class EvalAgentEvaluationRecord:
 
         eval_agent_evaluation_record = cls(
             agent_id=agent_id,
+            agent_removed=agent_removed,
             config=config,
             created_at=created_at,
             evaluation_id=evaluation_id,

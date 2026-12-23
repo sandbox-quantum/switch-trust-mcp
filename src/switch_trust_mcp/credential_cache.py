@@ -63,12 +63,18 @@ class ClientCache(Generic[ClientT]):
     """
 
     def __init__(
-        self, factory: Callable[[str], ClientT], max_entries: int = 1000
+        self,
+        factory: Callable[[str], ClientT],
+        max_entries: int = 1000,
+        close_delay_seconds: float = 0.0,
     ) -> None:
         if max_entries < 1:
             raise ValueError("max_entries must be at least 1")
+        if close_delay_seconds < 0:
+            raise ValueError("close_delay_seconds must not be negative")
         self._factory = factory
         self._max_entries = max_entries
+        self._close_delay_seconds = close_delay_seconds
         self._entries: OrderedDict[str, ClientT] = OrderedDict()
         self._lock = threading.Lock()
 
@@ -81,9 +87,19 @@ class ClientCache(Generic[ClientT]):
                 return client
             client = self._factory(api_key)
             self._entries[key] = client
+            evicted = None
             if len(self._entries) > self._max_entries:
-                self._entries.popitem(last=False)
-            return client
+                _, evicted = self._entries.popitem(last=False)
+        # Closed outside the lock so a slow close can't block other callers.
+        close = getattr(evicted, "close", None)
+        if close is not None:
+            if self._close_delay_seconds:
+                timer = threading.Timer(self._close_delay_seconds, close)
+                timer.daemon = True
+                timer.start()
+            else:
+                close()
+        return client
 
     def __len__(self) -> int:
         with self._lock:
@@ -124,14 +140,23 @@ class RateLimiter:
     reason about per-key lock lifecycles.
     """
 
-    def __init__(self, rate: float, burst: float) -> None:
+    def __init__(self, rate: float, burst: float, max_keys: int = 10_000) -> None:
         if rate <= 0 or burst <= 0:
             raise ValueError("rate and burst must be positive")
+        if max_keys < 1:
+            raise ValueError("max_keys must be at least 1")
         self._rate = rate
         self._burst = burst
-        # hash(api_key) -> (tokens available, last refill timestamp)
-        self._buckets: dict[str, tuple[float, float]] = {}
+        self._max_keys = max_keys
+        # hash(api_key) -> (tokens, last refill), least recently used first.
+        self._buckets: OrderedDict[str, tuple[float, float]] = OrderedDict()
         self._lock = threading.Lock()
+
+    def _store(self, key: str, value: tuple[float, float]) -> None:
+        self._buckets[key] = value
+        self._buckets.move_to_end(key)
+        if len(self._buckets) > self._max_keys:
+            self._buckets.popitem(last=False)
 
     def acquire(self, api_key: str, cost: float = 1.0) -> None:
         if cost <= 0:
@@ -142,11 +167,11 @@ class RateLimiter:
             tokens, last_refill = self._buckets.get(key, (self._burst, now))
             tokens = min(self._burst, tokens + (now - last_refill) * self._rate)
             if tokens < cost:
-                self._buckets[key] = (tokens, now)
+                self._store(key, (tokens, now))
                 raise RateLimitExceeded(
                     retry_after_seconds=(cost - tokens) / self._rate
                 )
-            self._buckets[key] = (tokens - cost, now)
+            self._store(key, (tokens - cost, now))
 
     def __len__(self) -> int:
         with self._lock:

@@ -69,9 +69,10 @@ Every tool is a backend read, and each one is advertised in `tools/list` with
 - `get_context` — show the resolved instance / tenant / workspace.
 - `list_issues(severity?, rule_id?, category?, search?, page_size?, cursor?)` —
   list issues; paginated, `page_size` capped at 100.
-- `get_issue(issue_id, page_size?, cursor?)` — issue detail + assembled
-  rule-level remediation guidance + a page of affected objects; `objects` is
-  paginated the same way as `list_issues`.
+- `get_issue(issue_id, page_size?, cursor?, include_guidance?)` — issue detail
+  + a page of affected objects; `objects` is paginated the same way as
+  `list_issues`. Rule-level remediation guidance is added only with
+  `include_guidance=true`.
 - `get_finding_detail(issue_id, object_id, detail_id?)` — per-finding file path,
   code snippet, evidence, and inline remediation.
 - `find_issues_for_file(path, max_issues?)` — issues whose findings reference a
@@ -89,6 +90,8 @@ Every tool is a backend read, and each one is advertised in `tools/list` with
 - `list_models | list_agents(name?, severity?, supplier?, library?, page_size?, cursor?)`
 - `list_mcp_servers(name?, severity?, library?, page_size?, cursor?)`
 - `list_tools(name?, severity?, page_size?, cursor?)`
+- List rows omit tracing data, scope ids and repeated fields (tools also omit
+  `code_snippet`); the `get_*` tools return the full record.
 - `get_model | get_agent | get_tool | get_mcp_server(asset_id)` — detail plus
   attached issues, related assets, and code locations.
 
@@ -122,8 +125,8 @@ Every tool is a backend read, and each one is advertised in `tools/list` with
 - `list_roi_analyses(agent_id?, analysis_type?, page?, page_size?, order?)` —
   cost-optimization analysis results (findings + estimated `$` savings),
   latest first. `analysis_type` is one of `tool_bloat`, `model_optimizer`,
-  `verbosity`, `context_cache_waste`, `retry_loop_waste`. `page_size` capped
-  at 100.
+  `verbosity`, `context_cache_waste`, `retry_loop_waste`,
+  `step_repetition_waste`, `guardrail_savings`. `page_size` capped at 100.
 - `get_latest_roi_analyses(agent_id, analysis_types)` — the latest *finished*
   result per type for one agent, i.e. its current recommendations. Both
   arguments are required; a type with no finished run is simply absent from
@@ -141,8 +144,8 @@ Every tool is a backend read, and each one is advertised in `tools/list` with
   adversarial-probe evaluations.
 - `list_agent_evaluations(agent_id?, evaluation_id?, search?, page?, page_size?, order?)`
   — agent↔evaluation assignments, each with `latest_run_status`/`progress`/
-  `summary` and a `score_trend` (last 5 scores). Page-numbered; `page_size`
-  capped at 100.
+  `summary` and a `score_trend` (last 5 scores); `latest_scored_run_*` is
+  omitted when it is the latest run. Page-numbered; `page_size` capped at 100.
 - `get_agent_evaluation(agent_evaluation_id)` — one assignment's full detail.
 - `get_agent_evaluation_summary(agent_id)` — one agent's evaluation health
   rollup: health score, per-category OWASP coverage, and score trend.
@@ -153,9 +156,9 @@ Every tool is a backend read, and each one is advertised in `tools/list` with
 - `list_evaluation_run_results(evaluation_run_id, page?, page_size?, order?)`
   — one run's per-prompt results; `status` is `passed`/`failed`/`error`/
   `scored`. There is no single-result detail endpoint, so `conversation`
-  transcripts are trimmed rather than dropped: every turn is kept but each
-  turn's text is truncated to 300 characters. Page-numbered; `page_size`
-  capped at 100.
+  transcripts are trimmed rather than dropped: every turn is kept, but user
+  turns are truncated to 150 characters and the others to 300. Page-numbered;
+  `page_size` defaults to 10 and is capped at 100.
 - `get_agent_endpoint(agent_id)` — an agent's red-teaming target-endpoint
   config (`endpoint_url`, `endpoint_auth_type`, `model_type`, `config`);
   secrets are redacted server-side and always come back empty.

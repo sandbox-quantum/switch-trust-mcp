@@ -5,6 +5,8 @@ with a trivial factory and the rate limiter with a fake clock, so timing is
 deterministic.
 """
 
+import threading
+
 import pytest
 
 from switch_trust_mcp.credential_cache import (
@@ -87,6 +89,41 @@ class TestClientCache:
         cache.get("sk_a")  # still cached: no second factory call
         assert calls == ["sk_a", "sk_b", "sk_c"]
 
+    def test_closes_the_evicted_client(self):
+        class Closable:
+            closed = False
+
+            def close(self):
+                self.closed = True
+
+        clients = {}
+        cache = ClientCache(
+            lambda key: clients.setdefault(key, Closable()), max_entries=1
+        )
+        cache.get("sk_a")
+        cache.get("sk_b")  # evicts sk_a
+        assert clients["sk_a"].closed
+        assert not clients["sk_b"].closed
+
+    def test_delays_closing_the_evicted_client(self):
+        closed = threading.Event()
+
+        class Closable:
+            def close(self):
+                closed.set()
+
+        cache = ClientCache(
+            lambda key: Closable(), max_entries=1, close_delay_seconds=0.2
+        )
+        cache.get("sk_a")
+        cache.get("sk_b")  # evicts sk_a, which may still be in use
+        assert not closed.is_set()
+        assert closed.wait(5)
+
+    def test_rejects_a_negative_close_delay(self):
+        with pytest.raises(ValueError):
+            ClientCache(lambda api_key: object(), close_delay_seconds=-1)
+
     def test_rejects_non_positive_max_entries(self):
         with pytest.raises(ValueError):
             ClientCache(lambda api_key: object(), max_entries=0)
@@ -98,6 +135,12 @@ class TestClientCache:
 
 
 class TestRateLimiter:
+    def test_keeps_at_most_max_keys_buckets(self):
+        limiter = RateLimiter(rate=1, burst=1, max_keys=2)
+        for key in ("sk_a", "sk_b", "sk_c"):
+            limiter.acquire(key)
+        assert len(limiter) == 2
+
     def test_allows_up_to_burst_immediately(self):
         limiter = RateLimiter(rate=1, burst=3)
         limiter.acquire("sk_a")

@@ -1,9 +1,6 @@
-The following document describes an AI-SPM finding and the remediation options
-available for it.
+The following instructions guide the process of determining appropriate remediation options for this Switch Trust finding.
 
-<remediation_guidance>
 {{remediation_guidance}}
-</remediation_guidance>
 
 The remediation categories under "General Advice" are listed from strongest to least
 effective measures: Avoidance > Mitigation > Acceptance.

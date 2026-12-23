@@ -79,6 +79,9 @@ from .roi_interaction_record import RoiInteractionRecord
 from .roi_interaction_record_tool_definitions_item import (
     RoiInteractionRecordToolDefinitionsItem,
 )
+from .roi_interaction_record_tool_response_item import (
+    RoiInteractionRecordToolResponseItem,
+)
 from .roi_interaction_record_tool_use_item import RoiInteractionRecordToolUseItem
 from .roi_list_agent_activity_result import RoiListAgentActivityResult
 from .roi_list_analyses_order import RoiListAnalysesOrder
@@ -144,6 +147,7 @@ __all__ = (
     "RoiGetLatestAnalysesResponse200",
     "RoiInteractionRecord",
     "RoiInteractionRecordToolDefinitionsItem",
+    "RoiInteractionRecordToolResponseItem",
     "RoiInteractionRecordToolUseItem",
     "RoiListAgentActivityResult",
     "RoiListAnalysesOrder",
